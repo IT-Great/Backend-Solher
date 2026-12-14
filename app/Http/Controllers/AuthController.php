@@ -57,43 +57,115 @@ class AuthController extends Controller
     //     ], 201);
     // }
 
+    // public function register(Request $request)
+    // {
+    //     $validator = Validator::make($request->all(), [
+    //         'first_name' => 'required|string|max:255',
+    //         'last_name' => 'required|string|max:255',
+    //         'email' => 'required|string|email|max:255|unique:users',
+    //         'password' => 'required|string|min:8',
+    //         'birthday_date' => 'required|date|before:today',
+    //     ]);
+
+    //     if ($validator->fails()) {
+    //         return response()->json($validator->errors(), 422);
+    //     }
+
+    //     $subscriber = Subscriber::where('email', $request->email)->first();
+    //     $isSubscribed = $subscriber ? true : false;
+
+    //     $user = User::create([
+    //         'first_name' => $request->first_name,
+    //         'last_name' => $request->last_name,
+    //         'email' => $request->email,
+    //         'password' => Hash::make($request->password),
+    //         'birthday_date' => $request->birthday_date,
+    //         'is_subscribed' => $isSubscribed,
+    //         'point' => 250, // 👈 Otomatis berikan 250 Poin (Setara Rp 250.000)
+    //     ]);
+
+    //     if ($subscriber) {
+    //         $subscriber->update(['is_registered' => true]);
+    //     }
+
+    //     // 👈 Langsung berikan Token agar pengguna auto-login dari pop-up
+    //     $token = $user->createToken('auth_token')->plainTextToken;
+
+    //     return response()->json([
+    //         'message' => 'User berhasil didaftarkan',
+    //         'user' => $user,
+    //         'access_token' => $token,
+    //     ], 201);
+    // }
+
     public function register(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'first_name' => 'required|string|max:255',
-            'last_name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users',
-            'password' => 'required|string|min:8',
+            'first_name'    => 'required|string|max:255',
+            'last_name'     => 'required|string|max:255',
+            'email'         => 'required|string|email|max:255|unique:users',
+            'password'      => 'required|string|min:8',
             'birthday_date' => 'required|date|before:today',
+            'is_subscribed' => 'nullable|boolean',
         ]);
 
         if ($validator->fails()) {
             return response()->json($validator->errors(), 422);
         }
 
-        $subscriber = Subscriber::where('email', $request->email)->first();
-        $isSubscribed = $subscriber ? true : false;
+        $email = Str::lower($request->email);
+        $wantsToSubscribe = $request->boolean('is_subscribed');
+        $subscriber = Subscriber::where('email', $email)->first();
 
-        $user = User::create([
-            'first_name' => $request->first_name,
-            'last_name' => $request->last_name,
-            'email' => $request->email,
-            'password' => Hash::make($request->password),
-            'birthday_date' => $request->birthday_date,
-            'is_subscribed' => $isSubscribed,
-            'point' => 250, // 👈 Otomatis berikan 250 Poin (Setara Rp 250.000)
-        ]);
+        $isSubscribed = false;
+        $shouldSendWelcomeMail = false;
 
         if ($subscriber) {
-            $subscriber->update(['is_registered' => true]);
+            if ($wantsToSubscribe && !$subscriber->is_active) {
+                $subscriber->update([
+                    'is_active'     => true,
+                    'is_registered' => true,
+                ]);
+                $isSubscribed = true;
+                $shouldSendWelcomeMail = true;
+            } else {
+                $subscriber->update(['is_registered' => true]);
+                $isSubscribed = (bool) $subscriber->is_active;
+            }
+        } elseif ($wantsToSubscribe) {
+            Subscriber::create([
+                'email'         => $email,
+                'is_registered' => true,
+                'is_active'     => true,
+            ]);
+            $isSubscribed = true;
+            $shouldSendWelcomeMail = true;
         }
 
-        // 👈 Langsung berikan Token agar pengguna auto-login dari pop-up
+        $user = User::create([
+            'first_name'    => $request->first_name,
+            'last_name'     => $request->last_name,
+            'email'         => $email,
+            'password'      => Hash::make($request->password),
+            'birthday_date' => $request->birthday_date,
+            'is_subscribed' => $isSubscribed,
+            'point'         => 250, // Otomatis berikan 250 Poin (Setara Rp 250.000)
+        ]);
+
+        if ($shouldSendWelcomeMail) {
+            try {
+                Mail::to($email)->queue(new \App\Mail\WelcomeSubscriberMail($email));
+            } catch (\Exception $e) {
+                report($e);
+                Log::error('Register Subscribe Mail Error: ' . $e->getMessage());
+            }
+        }
+
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return response()->json([
-            'message' => 'User berhasil didaftarkan',
-            'user' => $user,
+            'message'      => 'User berhasil didaftarkan',
+            'user'         => $user,
             'access_token' => $token,
         ], 201);
     }
