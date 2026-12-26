@@ -2020,10 +2020,43 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
+use Carbon\Carbon;
 
 class PaymentController extends Controller
 {
     use IdempotentWebhook;
+
+    private const BLOCKED_SHIPMENT_DATES = [
+        '2026-12-25',
+        '2026-12-27',
+        '2026-12-31',
+        '2027-01-01',
+        '2027-01-02',
+        '2027-01-03',
+    ];
+
+    private function isHolidayShipmentDate(?string $date = null): bool
+    {
+        $targetDate = $date
+            ? Carbon::parse($date, 'Asia/Jakarta')->format('Y-m-d')
+            : now('Asia/Jakarta')->format('Y-m-d');
+
+        return in_array($targetDate, self::BLOCKED_SHIPMENT_DATES, true);
+    }
+
+    private function getHolidaySchedulePayload(): array
+    {
+        return [
+            'is_holiday'         => true,
+            'blocked_dates'      => self::BLOCKED_SHIPMENT_DATES,
+            'last_shipment_date' => '2026-12-30',
+            'resume_date'        => '2027-01-04',
+            'message'            => 'Pengiriman tidak tersedia pada tanggal yang dipilih karena libur operasional.',
+            'data'               => [],
+            'rates'              => [],
+            'pricing'            => [],
+        ];
+    }
 
     public function createInvoice(Request $request)
     {
@@ -2040,6 +2073,18 @@ class PaymentController extends Controller
             'use_points'      => 'nullable|integer|min:0',
             'currency'        => 'required|string|in:IDR,USD,SGD,EUR,MYR,AUD',
         ]);
+
+        if ($request->shipping_method === 'biteship') {
+            $targetShipmentDate = ($request->delivery_type === 'scheduled' && !empty($request->delivery_date))
+                ? $request->delivery_date
+                : now('Asia/Jakarta')->format('Y-m-d');
+
+            if ($this->isHolidayShipmentDate($targetShipmentDate)) {
+                return response()->json([
+                    'message' => 'Pengiriman tidak tersedia pada tanggal yang dipilih. Pengiriman terakhir sebelum libur adalah 30 Desember 2026, tidak ada pengiriman pada 25 & 27 Desember 2026 serta 31 Desember 2026 - 3 Januari 2027, dan pengiriman kembali beroperasi pada 4 Januari 2027.',
+                ], 422);
+            }
+        }
 
         $transaction = Transaction::with(['user', 'details.product', 'payment'])
             ->where('user_id', $request->user()->id)
@@ -2229,9 +2274,23 @@ class PaymentController extends Controller
 
     public function getShippingRates(Request $request)
     {
+        // $request->validate([
+        //     'is_guest' => 'nullable|boolean',
+        // ]);
+
         $request->validate([
-            'is_guest' => 'nullable|boolean',
+            'is_guest'      => 'nullable|boolean',
+            'delivery_type' => 'nullable|string|in:now,later,scheduled',
+            'delivery_date' => 'nullable|date',
         ]);
+
+        $targetShipmentDate = ($request->delivery_type === 'scheduled' && !empty($request->delivery_date))
+            ? $request->delivery_date
+            : now('Asia/Jakarta')->format('Y-m-d');
+
+        if ($this->isHolidayShipmentDate($targetShipmentDate)) {
+            return response()->json($this->getHolidaySchedulePayload(), 200);
+        }
 
         try {
             $origin = [

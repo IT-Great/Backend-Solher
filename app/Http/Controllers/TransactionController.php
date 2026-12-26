@@ -2073,6 +2073,8 @@ use App\Actions\Order\CancelTransactionAction;
 use App\Actions\Checkout\DeductInventoryAction;
 use App\Actions\Checkout\CreateTransactionAction;
 use App\Actions\Checkout\CalculateCartTotalsAction;
+use Carbon\Carbon;
+use Illuminate\Validation\ValidationException;
 
 class TransactionController extends Controller
 {
@@ -2160,6 +2162,156 @@ class TransactionController extends Controller
         }
     }
 
+    // public function checkout(
+    //     Request $request,
+    //     PromoMerdekaService $promoService,
+    //     CalculateCartTotalsAction $calculateTotals,
+    //     CreateTransactionAction $createTransaction,
+    //     DeductInventoryAction $deductInventory
+    // ) {
+    //     try {
+    //         $rules = [
+    //             'shipping_method' => 'required|in:free,biteship',
+    //             'use_points' => 'nullable|integer|min:0',
+    //             'shipping_cost' => 'nullable|numeric',
+    //             'courier_company' => 'nullable|string',
+    //             'courier_type' => 'nullable|string',
+    //             'delivery_type' => 'nullable|string',
+    //             'currency' => 'required|string',
+    //             'referral_code' => 'nullable|string',
+    //             'is_guest' => 'nullable|boolean',
+    //         ];
+
+    //         if ($request->is_guest) {
+    //             $rules['guest_data'] = 'required|array';
+    //             $rules['cart_items'] = 'required|array';
+    //         } else {
+    //             $rules['address_id'] = 'required';
+    //             $rules['cart_ids'] = 'required|array';
+    //             $rules['cart_ids.*'] = 'exists:carts,id';
+    //         }
+
+    //         $request->validate($rules);
+
+    //         if ($request->is_guest) {
+    //             $guest = $request->guest_data;
+
+    //             $user = User::firstOrCreate(
+    //                 ['email' => $guest['email']],
+    //                 [
+    //                     'first_name' => $guest['first_name'],
+    //                     'last_name' => $guest['last_name'] ?? '',
+    //                     'phone' => $guest['phone'],
+    //                     'password' => bcrypt(Str::random(16)),
+    //                     'usertype' => 'guest',
+    //                 ]
+    //             );
+
+    //             $address = \App\Models\Address::create([
+    //                 'user_id' => $user->id,
+    //                 'first_name_address' => $guest['first_name'],
+    //                 'last_name_address' => $guest['last_name'] ?? '',
+    //                 'phone' => $guest['phone'],
+    //                 'address_location' => $guest['address_location'],
+    //                 'city' => $guest['city'],
+    //                 'province' => $guest['province'],
+    //                 'postal_code' => $guest['postal_code'],
+    //                 'region' => $guest['region'] ?? 'Indonesia',
+    //                 'is_default' => true,
+    //             ]);
+
+    //             $cartIds = [];
+    //             foreach ($request->cart_items as $cItem) {
+    //                 $product = Product::find($cItem['product_id']);
+    //                 if ($product) {
+    //                     $cart = Cart::create([
+    //                         'user_id' => $user->id,
+    //                         'product_id' => $product->id,
+    //                         'quantity' => $cItem['quantity'],
+    //                         'color' => $cItem['color'] ?? null,
+    //                         'gross_amount' => $product->price * $cItem['quantity'],
+    //                     ]);
+    //                     $cartIds[] = $cart->id;
+    //                 }
+    //             }
+
+    //             $request->merge([
+    //                 'address_id' => $address->id,
+    //                 'cart_ids' => $cartIds
+    //             ]);
+    //             $request->setUserResolver(function () use ($user) {
+    //                 return $user;
+    //             });
+    //         } else {
+    //             $user = $request->user('sanctum');
+    //             $request->setUserResolver(function () use ($user) {
+    //                 return $user;
+    //             });
+    //         }
+
+    //         $cartItems = Cart::with('product.category')
+    //             ->where('user_id', $user->id)
+    //             ->whereIn('id', $request->cart_ids)
+    //             ->get();
+
+    //         if ($cartItems->isEmpty()) {
+    //             return response()->json(['message' => 'No items selected for checkout'], 400);
+    //         }
+
+    //         $locks = [];
+    //         $productIds = $cartItems->pluck('product_id')->sort()->unique();
+
+    //         foreach ($productIds as $pId) {
+    //             $lock = Cache::lock('checkout_product_' . $pId, 15);
+
+    //             if (!$lock->block(5)) {
+    //                 foreach ($locks as $acquiredLock) {
+    //                     $acquiredLock->release();
+    //                 }
+    //                 return response()->json([
+    //                     'message' => 'Lalu lintas antrean sangat padat untuk barang ini. Sistem sedang mengamankan stok Anda, silakan klik tombol Pay Now sekali lagi dalam beberapa detik.'
+    //                 ], 429);
+    //             }
+    //             $locks[] = $lock;
+    //         }
+
+    //         try {
+    //             $transactionData = DB::transaction(function () use ($user, $cartItems, $request, $promoService, $calculateTotals, $createTransaction, $deductInventory) {
+    //                 $lockedUser = User::lockForUpdate()->find($user->id);
+
+    //                 $totals = $calculateTotals->execute($lockedUser, $cartItems, $request, $promoService);
+    //                 $transaction = $createTransaction->execute($lockedUser, $request, $totals);
+
+    //                 $deductInventory->execute($transaction, $cartItems, $totals['finalItemPrices']);
+
+    //                 return [
+    //                     'transaction' => $transaction,
+    //                     'currency' => $request->currency,
+    //                 ];
+    //             });
+
+    //             event(new \App\Events\DashboardUpdated());
+
+    //             $paymentController = app(PaymentController::class);
+    //             $request->merge([
+    //                 'transaction_id' => $transactionData['transaction']->id,
+    //                 'currency' => $transactionData['currency'],
+    //                 'user_id' => $user->id
+    //             ]);
+
+    //             return $paymentController->createInvoice($request);
+    //         } finally {
+    //             foreach ($locks as $lock) {
+    //                 $lock->release();
+    //             }
+    //         }
+    //     } catch (\Throwable $e) {
+    //         report($e);
+    //         Log::error('CHECKOUT FATAL ERROR: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
+    //         return response()->json(['message' => 'Internal Server Error: ' . $e->getMessage()], 500);
+    //     }
+    // }
+
     public function checkout(
         Request $request,
         PromoMerdekaService $promoService,
@@ -2167,30 +2319,46 @@ class TransactionController extends Controller
         CreateTransactionAction $createTransaction,
         DeductInventoryAction $deductInventory
     ) {
-        try {
-            $rules = [
-                'shipping_method' => 'required|in:free,biteship',
-                'use_points' => 'nullable|integer|min:0',
-                'shipping_cost' => 'nullable|numeric',
-                'courier_company' => 'nullable|string',
-                'courier_type' => 'nullable|string',
-                'delivery_type' => 'nullable|string',
-                'currency' => 'required|string',
-                'referral_code' => 'nullable|string',
-                'is_guest' => 'nullable|boolean',
-            ];
+        $rules = [
+            'shipping_method' => 'required|in:free,biteship',
+            'use_points'      => 'nullable|integer|min:0',
+            'shipping_cost'   => 'nullable|numeric',
+            'courier_company' => 'nullable|string',
+            'courier_type'    => 'nullable|string',
+            'delivery_type'   => 'nullable|string|in:now,later,scheduled',
+            'delivery_date'   => 'nullable|date',
+            'delivery_time'   => 'nullable|date_format:H:i',
+            'currency'        => 'required|string',
+            'referral_code'   => 'nullable|string',
+            'is_guest'        => 'nullable|boolean',
+        ];
 
-            if ($request->is_guest) {
-                $rules['guest_data'] = 'required|array';
-                $rules['cart_items'] = 'required|array';
-            } else {
-                $rules['address_id'] = 'required';
-                $rules['cart_ids'] = 'required|array';
-                $rules['cart_ids.*'] = 'exists:carts,id';
+        if ($request->is_guest) {
+            $rules['guest_data'] = 'required|array';
+            $rules['cart_items'] = 'required|array';
+        } else {
+            $rules['address_id'] = 'required';
+            $rules['cart_ids'] = 'required|array';
+            $rules['cart_ids.*'] = 'exists:carts,id';
+        }
+
+        // Validasi di luar try/catch utama agar ValidationException tetap mengembalikan 422
+        $request->validate($rules);
+
+        // Proteksi jadwal libur pengiriman SEBELUM buat data guest / potong stok / buat transaksi
+        if ($request->shipping_method === 'biteship') {
+            $targetShipmentDate = ($request->delivery_type === 'scheduled' && !empty($request->delivery_date))
+                ? $request->delivery_date
+                : now('Asia/Jakarta')->format('Y-m-d');
+
+            if ($this->isHolidayShipmentDate($targetShipmentDate)) {
+                return response()->json([
+                    'message' => 'Pengiriman tidak tersedia pada tanggal yang dipilih. Pengiriman terakhir sebelum libur adalah 30 Desember 2026, tidak ada pengiriman pada 25 & 27 Desember 2026 serta 31 Desember 2026 - 3 Januari 2027, dan pengiriman kembali beroperasi pada 4 Januari 2027.',
+                ], 422);
             }
+        }
 
-            $request->validate($rules);
-
+        try {
             if ($request->is_guest) {
                 $guest = $request->guest_data;
 
@@ -2198,24 +2366,24 @@ class TransactionController extends Controller
                     ['email' => $guest['email']],
                     [
                         'first_name' => $guest['first_name'],
-                        'last_name' => $guest['last_name'] ?? '',
-                        'phone' => $guest['phone'],
-                        'password' => bcrypt(Str::random(16)),
-                        'usertype' => 'guest',
+                        'last_name'  => $guest['last_name'] ?? '',
+                        'phone'      => $guest['phone'],
+                        'password'   => bcrypt(Str::random(16)),
+                        'usertype'   => 'guest',
                     ]
                 );
 
                 $address = \App\Models\Address::create([
-                    'user_id' => $user->id,
+                    'user_id'            => $user->id,
                     'first_name_address' => $guest['first_name'],
-                    'last_name_address' => $guest['last_name'] ?? '',
-                    'phone' => $guest['phone'],
-                    'address_location' => $guest['address_location'],
-                    'city' => $guest['city'],
-                    'province' => $guest['province'],
-                    'postal_code' => $guest['postal_code'],
-                    'region' => $guest['region'] ?? 'Indonesia',
-                    'is_default' => true,
+                    'last_name_address'  => $guest['last_name'] ?? '',
+                    'phone'              => $guest['phone'],
+                    'address_location'   => $guest['address_location'],
+                    'city'               => $guest['city'],
+                    'province'           => $guest['province'],
+                    'postal_code'        => $guest['postal_code'],
+                    'region'             => $guest['region'] ?? 'Indonesia',
+                    'is_default'         => true,
                 ]);
 
                 $cartIds = [];
@@ -2223,10 +2391,10 @@ class TransactionController extends Controller
                     $product = Product::find($cItem['product_id']);
                     if ($product) {
                         $cart = Cart::create([
-                            'user_id' => $user->id,
-                            'product_id' => $product->id,
-                            'quantity' => $cItem['quantity'],
-                            'color' => $cItem['color'] ?? null,
+                            'user_id'      => $user->id,
+                            'product_id'   => $product->id,
+                            'quantity'     => $cItem['quantity'],
+                            'color'        => $cItem['color'] ?? null,
                             'gross_amount' => $product->price * $cItem['quantity'],
                         ]);
                         $cartIds[] = $cart->id;
@@ -2235,13 +2403,16 @@ class TransactionController extends Controller
 
                 $request->merge([
                     'address_id' => $address->id,
-                    'cart_ids' => $cartIds
+                    'cart_ids'   => $cartIds,
                 ]);
                 $request->setUserResolver(function () use ($user) {
                     return $user;
                 });
             } else {
                 $user = $request->user('sanctum');
+                if (!$user) {
+                    return response()->json(['message' => 'Unauthorized. Please login again.'], 401);
+                }
                 $request->setUserResolver(function () use ($user) {
                     return $user;
                 });
@@ -2284,7 +2455,7 @@ class TransactionController extends Controller
 
                     return [
                         'transaction' => $transaction,
-                        'currency' => $request->currency,
+                        'currency'    => $request->currency,
                     ];
                 });
 
@@ -2293,8 +2464,8 @@ class TransactionController extends Controller
                 $paymentController = app(PaymentController::class);
                 $request->merge([
                     'transaction_id' => $transactionData['transaction']->id,
-                    'currency' => $transactionData['currency'],
-                    'user_id' => $user->id
+                    'currency'       => $transactionData['currency'],
+                    'user_id'        => $user->id,
                 ]);
 
                 return $paymentController->createInvoice($request);
@@ -2303,6 +2474,8 @@ class TransactionController extends Controller
                     $lock->release();
                 }
             }
+        } catch (ValidationException $e) {
+            throw $e;
         } catch (\Throwable $e) {
             report($e);
             Log::error('CHECKOUT FATAL ERROR: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
@@ -2638,10 +2811,10 @@ class TransactionController extends Controller
         $refunds = \App\Models\Transaction::with('details.product') // Load relasi produk agar bisa ditampilkan di UI
             ->where('user_id', $user->id)
             ->whereIn('status', [
-                'refund_requested', 
-                'refund_approved', 
-                'refunded', 
-                'refund_rejected', 
+                'refund_requested',
+                'refund_approved',
+                'refunded',
+                'refund_rejected',
                 'refund_manual_required'
             ])
             ->orderBy('updated_at', 'desc')
