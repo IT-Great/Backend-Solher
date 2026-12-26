@@ -2051,33 +2051,56 @@
 
 namespace App\Http\Controllers;
 
-use App\Models\Cart;
-use App\Models\User;
-use App\Models\Product;
-use App\Models\Transaction;
-use Illuminate\Support\Str;
-use App\Models\ProductStock;
-use Illuminate\Http\Request;
-use App\Mail\RefundResultMail;
-use App\Services\BiteshipService;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
-use App\Services\FileUploadService;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Mail;
-use App\Services\PromoMerdekaService;
-use Illuminate\Support\Facades\Cache;
+use App\Actions\Checkout\CalculateCartTotalsAction;
+use App\Actions\Checkout\CreateTransactionAction;
+use App\Actions\Checkout\DeductInventoryAction;
+use App\Actions\Order\CancelTransactionAction;
 use App\Actions\Order\ProcessRefundAction;
 use App\Actions\Order\RestoreInventoryAction;
-use App\Actions\Order\CancelTransactionAction;
-use App\Actions\Checkout\DeductInventoryAction;
-use App\Actions\Checkout\CreateTransactionAction;
-use App\Actions\Checkout\CalculateCartTotalsAction;
+use App\Events\DashboardUpdated;
+use App\Jobs\NotifyStockWaitlistJob;
+use App\Jobs\ProcessBiteshipWebhookJob;
+use App\Mail\RefundResultMail;
+use App\Models\Address;
+use App\Models\Cart;
+use App\Models\MonthlySalesAggregate;
+use App\Models\Product;
+use App\Models\ProductStock;
+use App\Models\Transaction;
+use App\Models\User;
+use App\Services\BiteshipService;
+use App\Services\FileUploadService;
+use App\Services\PromoMerdekaService;
 use Carbon\Carbon;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class TransactionController extends Controller
 {
+    private const BLOCKED_SHIPMENT_DATES = [
+        '2026-12-25',
+        '2026-12-27',
+        '2026-12-31',
+        '2027-01-01',
+        '2027-01-02',
+        '2027-01-03',
+    ];
+
+    private function isHolidayShipmentDate(?string $date = null): bool
+    {
+        $targetDate = $date
+            ? Carbon::parse($date, 'Asia/Jakarta')->format('Y-m-d')
+            : now('Asia/Jakarta')->format('Y-m-d');
+
+        return in_array($targetDate, self::BLOCKED_SHIPMENT_DATES, true);
+    }
+
     private function clearTransactionProductCache(Transaction $transaction)
     {
         foreach ($transaction->details as $detail) {
@@ -2087,7 +2110,9 @@ class TransactionController extends Controller
 
     private function checkAndAssignMembership(User $user)
     {
-        if ($user->is_membership) return;
+        if ($user->is_membership) {
+            return;
+        }
         $totalSpent = Transaction::where('user_id', $user->id)->where('status', 'completed')->sum('total_amount');
         if ($totalSpent >= 100000) {
             $user->update(['is_membership' => true]);
@@ -2096,7 +2121,9 @@ class TransactionController extends Controller
 
     private function revokeMembershipIfBelowThreshold(User $user)
     {
-        if (!$user->is_membership) return;
+        if (! $user->is_membership) {
+            return;
+        }
         $totalSpent = Transaction::where('user_id', $user->id)->where('status', 'completed')->sum('total_amount');
         if ($totalSpent < 100000) {
             $user->update(['is_membership' => false]);
@@ -2105,10 +2132,14 @@ class TransactionController extends Controller
 
     public function restoreProductStock($productId, $quantityToRestore)
     {
-        if ($quantityToRestore <= 0) return;
+        if ($quantityToRestore <= 0) {
+            return;
+        }
 
         $product = Product::lockForUpdate()->find($productId);
-        if (!$product) return;
+        if (! $product) {
+            return;
+        }
 
         $remainingToRestore = $quantityToRestore;
 
@@ -2119,7 +2150,9 @@ class TransactionController extends Controller
             ->get();
 
         foreach ($incompleteBatches as $batch) {
-            if ($remainingToRestore <= 0) break;
+            if ($remainingToRestore <= 0) {
+                break;
+            }
 
             $spaceAvailable = $batch->initial_quantity - $batch->quantity;
 
@@ -2144,7 +2177,7 @@ class TransactionController extends Controller
             } else {
                 ProductStock::create([
                     'product_id' => $productId,
-                    'batch_code' => 'RET-' . now()->format('YmdHis') . '-' . strtoupper(Str::random(4)),
+                    'batch_code' => 'RET-'.now()->format('YmdHis').'-'.strtoupper(Str::random(4)),
                     'quantity' => $remainingToRestore,
                     'initial_quantity' => $remainingToRestore,
                 ]);
@@ -2158,7 +2191,7 @@ class TransactionController extends Controller
 
         // 👇 TRIGGER RESTOCK ENGINE: Jika sebelumnya stok 0 dan kini bertambah, kabari antrean tunggu! 👇
         if ($wasOutOfStock && $quantityToRestore > 0) {
-            \App\Jobs\NotifyStockWaitlistJob::dispatch($product->id)->afterCommit();
+            NotifyStockWaitlistJob::dispatch($product->id)->afterCommit();
         }
     }
 
@@ -2321,16 +2354,16 @@ class TransactionController extends Controller
     ) {
         $rules = [
             'shipping_method' => 'required|in:free,biteship',
-            'use_points'      => 'nullable|integer|min:0',
-            'shipping_cost'   => 'nullable|numeric',
+            'use_points' => 'nullable|integer|min:0',
+            'shipping_cost' => 'nullable|numeric',
             'courier_company' => 'nullable|string',
-            'courier_type'    => 'nullable|string',
-            'delivery_type'   => 'nullable|string|in:now,later,scheduled',
-            'delivery_date'   => 'nullable|date',
-            'delivery_time'   => 'nullable|date_format:H:i',
-            'currency'        => 'required|string',
-            'referral_code'   => 'nullable|string',
-            'is_guest'        => 'nullable|boolean',
+            'courier_type' => 'nullable|string',
+            'delivery_type' => 'nullable|string|in:now,later,scheduled',
+            'delivery_date' => 'nullable|date',
+            'delivery_time' => 'nullable|date_format:H:i',
+            'currency' => 'required|string',
+            'referral_code' => 'nullable|string',
+            'is_guest' => 'nullable|boolean',
         ];
 
         if ($request->is_guest) {
@@ -2347,7 +2380,7 @@ class TransactionController extends Controller
 
         // Proteksi jadwal libur pengiriman SEBELUM buat data guest / potong stok / buat transaksi
         if ($request->shipping_method === 'biteship') {
-            $targetShipmentDate = ($request->delivery_type === 'scheduled' && !empty($request->delivery_date))
+            $targetShipmentDate = ($request->delivery_type === 'scheduled' && ! empty($request->delivery_date))
                 ? $request->delivery_date
                 : now('Asia/Jakarta')->format('Y-m-d');
 
@@ -2366,24 +2399,24 @@ class TransactionController extends Controller
                     ['email' => $guest['email']],
                     [
                         'first_name' => $guest['first_name'],
-                        'last_name'  => $guest['last_name'] ?? '',
-                        'phone'      => $guest['phone'],
-                        'password'   => bcrypt(Str::random(16)),
-                        'usertype'   => 'guest',
+                        'last_name' => $guest['last_name'] ?? '',
+                        'phone' => $guest['phone'],
+                        'password' => bcrypt(Str::random(16)),
+                        'usertype' => 'guest',
                     ]
                 );
 
-                $address = \App\Models\Address::create([
-                    'user_id'            => $user->id,
+                $address = Address::create([
+                    'user_id' => $user->id,
                     'first_name_address' => $guest['first_name'],
-                    'last_name_address'  => $guest['last_name'] ?? '',
-                    'phone'              => $guest['phone'],
-                    'address_location'   => $guest['address_location'],
-                    'city'               => $guest['city'],
-                    'province'           => $guest['province'],
-                    'postal_code'        => $guest['postal_code'],
-                    'region'             => $guest['region'] ?? 'Indonesia',
-                    'is_default'         => true,
+                    'last_name_address' => $guest['last_name'] ?? '',
+                    'phone' => $guest['phone'],
+                    'address_location' => $guest['address_location'],
+                    'city' => $guest['city'],
+                    'province' => $guest['province'],
+                    'postal_code' => $guest['postal_code'],
+                    'region' => $guest['region'] ?? 'Indonesia',
+                    'is_default' => true,
                 ]);
 
                 $cartIds = [];
@@ -2391,10 +2424,10 @@ class TransactionController extends Controller
                     $product = Product::find($cItem['product_id']);
                     if ($product) {
                         $cart = Cart::create([
-                            'user_id'      => $user->id,
-                            'product_id'   => $product->id,
-                            'quantity'     => $cItem['quantity'],
-                            'color'        => $cItem['color'] ?? null,
+                            'user_id' => $user->id,
+                            'product_id' => $product->id,
+                            'quantity' => $cItem['quantity'],
+                            'color' => $cItem['color'] ?? null,
                             'gross_amount' => $product->price * $cItem['quantity'],
                         ]);
                         $cartIds[] = $cart->id;
@@ -2403,14 +2436,14 @@ class TransactionController extends Controller
 
                 $request->merge([
                     'address_id' => $address->id,
-                    'cart_ids'   => $cartIds,
+                    'cart_ids' => $cartIds,
                 ]);
                 $request->setUserResolver(function () use ($user) {
                     return $user;
                 });
             } else {
                 $user = $request->user('sanctum');
-                if (!$user) {
+                if (! $user) {
                     return response()->json(['message' => 'Unauthorized. Please login again.'], 401);
                 }
                 $request->setUserResolver(function () use ($user) {
@@ -2431,14 +2464,15 @@ class TransactionController extends Controller
             $productIds = $cartItems->pluck('product_id')->sort()->unique();
 
             foreach ($productIds as $pId) {
-                $lock = Cache::lock('checkout_product_' . $pId, 15);
+                $lock = Cache::lock('checkout_product_'.$pId, 15);
 
-                if (!$lock->block(5)) {
+                if (! $lock->block(5)) {
                     foreach ($locks as $acquiredLock) {
                         $acquiredLock->release();
                     }
+
                     return response()->json([
-                        'message' => 'Lalu lintas antrean sangat padat untuk barang ini. Sistem sedang mengamankan stok Anda, silakan klik tombol Pay Now sekali lagi dalam beberapa detik.'
+                        'message' => 'Lalu lintas antrean sangat padat untuk barang ini. Sistem sedang mengamankan stok Anda, silakan klik tombol Pay Now sekali lagi dalam beberapa detik.',
                     ], 429);
                 }
                 $locks[] = $lock;
@@ -2455,17 +2489,17 @@ class TransactionController extends Controller
 
                     return [
                         'transaction' => $transaction,
-                        'currency'    => $request->currency,
+                        'currency' => $request->currency,
                     ];
                 });
 
-                event(new \App\Events\DashboardUpdated());
+                event(new DashboardUpdated);
 
                 $paymentController = app(PaymentController::class);
                 $request->merge([
                     'transaction_id' => $transactionData['transaction']->id,
-                    'currency'       => $transactionData['currency'],
-                    'user_id'        => $user->id,
+                    'currency' => $transactionData['currency'],
+                    'user_id' => $user->id,
                 ]);
 
                 return $paymentController->createInvoice($request);
@@ -2478,8 +2512,9 @@ class TransactionController extends Controller
             throw $e;
         } catch (\Throwable $e) {
             report($e);
-            Log::error('CHECKOUT FATAL ERROR: ' . $e->getMessage(), ['trace' => $e->getTraceAsString()]);
-            return response()->json(['message' => 'Internal Server Error: ' . $e->getMessage()], 500);
+            Log::error('CHECKOUT FATAL ERROR: '.$e->getMessage(), ['trace' => $e->getTraceAsString()]);
+
+            return response()->json(['message' => 'Internal Server Error: '.$e->getMessage()], 500);
         }
     }
 
@@ -2538,7 +2573,7 @@ class TransactionController extends Controller
     {
         $transactions = Transaction::with(['user', 'details.product', 'address'])
             ->latest()->get();
-            // ->paginate(20);
+        // ->paginate(20);
 
         return response()->json($transactions);
     }
@@ -2547,7 +2582,7 @@ class TransactionController extends Controller
     {
         $transaction = Transaction::where('user_id', $request->user()->id)->findOrFail($id);
 
-        if (!in_array($transaction->status, ['awaiting_payment', 'pending', 'processing'])) {
+        if (! in_array($transaction->status, ['awaiting_payment', 'pending', 'processing'])) {
             return response()->json(['message' => 'Cannot cancel this order.'], 400);
         }
 
@@ -2557,7 +2592,7 @@ class TransactionController extends Controller
             $this->clearTransactionProductCache($transaction);
             $this->revokeMembershipIfBelowThreshold($transaction->user);
 
-            event(new \App\Events\DashboardUpdated());
+            event(new DashboardUpdated);
 
             return response()->json(['message' => $result['message']]);
         } catch (\Exception $e) {
@@ -2574,14 +2609,14 @@ class TransactionController extends Controller
         }
 
         $transaction->markAsCompleted();
-        event(new \App\Events\DashboardUpdated());
+        event(new DashboardUpdated);
 
         $freshUser = $request->user()->fresh();
 
         return response()->json([
             'message' => 'Order completed!',
             'new_point_balance' => $freshUser->point,
-            'is_member' => $freshUser->is_membership
+            'is_member' => $freshUser->is_membership,
         ]);
     }
 
@@ -2589,7 +2624,7 @@ class TransactionController extends Controller
     {
         $transaction = Transaction::where('user_id', $request->user()->id)->findOrFail($id);
 
-        if (!in_array($transaction->status, ['completed', 'shipping_failed'])) {
+        if (! in_array($transaction->status, ['completed', 'shipping_failed'])) {
             return response()->json(['message' => 'Cannot request refund for this order state.'], 400);
         }
 
@@ -2607,10 +2642,12 @@ class TransactionController extends Controller
                 'refund_proof_url' => $proofUrl,
             ]);
 
-            event(new \App\Events\DashboardUpdated());
+            event(new DashboardUpdated);
+
             return response()->json(['message' => 'Refund requested successfully. Waiting for admin approval.']);
         } catch (\Exception $e) {
-            Log::error('Upload refund proof gagal: ' . $e->getMessage());
+            Log::error('Upload refund proof gagal: '.$e->getMessage());
+
             return response()->json(['message' => 'Failed to process refund request. Please try again.'], 500);
         }
     }
@@ -2624,7 +2661,7 @@ class TransactionController extends Controller
             $this->clearTransactionProductCache($transaction);
             $this->revokeMembershipIfBelowThreshold($transaction->user);
 
-            event(new \App\Events\DashboardUpdated());
+            event(new DashboardUpdated);
 
             return response()->json($result);
         } catch (\Exception $e) {
@@ -2646,10 +2683,10 @@ class TransactionController extends Controller
             Mail::to($transaction->user->email)->send(new RefundResultMail($transaction, 'approve'));
         } catch (\Exception $e) {
             report($e);
-            Log::error("Gagal kirim email Approve Refund ke {$transaction->user->email}: " . $e->getMessage());
+            Log::error("Gagal kirim email Approve Refund ke {$transaction->user->email}: ".$e->getMessage());
         }
 
-        event(new \App\Events\DashboardUpdated());
+        event(new DashboardUpdated);
 
         return response()->json(['message' => 'Refund request approved. Email sent to customer.']);
     }
@@ -2668,10 +2705,10 @@ class TransactionController extends Controller
             Mail::to($transaction->user->email)->send(new RefundResultMail($transaction, 'reject'));
         } catch (\Exception $e) {
             report($e);
-            Log::error("Gagal kirim email Reject Refund ke {$transaction->user->email}: " . $e->getMessage());
+            Log::error("Gagal kirim email Reject Refund ke {$transaction->user->email}: ".$e->getMessage());
         }
 
-        event(new \App\Events\DashboardUpdated());
+        event(new DashboardUpdated);
 
         return response()->json(['message' => 'Refund request rejected. Email sent to customer.']);
     }
@@ -2695,7 +2732,7 @@ class TransactionController extends Controller
         $year = $request->query('year');
         $search = $request->query('search');
 
-        $query = \App\Models\MonthlySalesAggregate::query()
+        $query = MonthlySalesAggregate::query()
             ->select(
                 'product_id as id',
                 'product_code as code',
@@ -2734,16 +2771,19 @@ class TransactionController extends Controller
     {
         $transaction = Transaction::where('user_id', request()->user()->id)->findOrFail($id);
 
-        if ($transaction->shipping_method !== 'biteship' || !$transaction->biteship_order_id)
+        if ($transaction->shipping_method !== 'biteship' || ! $transaction->biteship_order_id) {
             return response()->json(['message' => 'Tracking unavailable.'], 400);
+        }
 
         try {
             $data = $biteship->getOrderTracking($transaction->biteship_order_id);
-            if (isset($data['success']) && $data['success'] === false)
+            if (isset($data['success']) && $data['success'] === false) {
                 return response()->json(['message' => $data['error'] ?? 'Order not found'], 400);
+            }
+
             return response()->json($data);
         } catch (\Exception $e) {
-            return response()->json(['message' => 'Failed to track: ' . $e->getMessage()], 500);
+            return response()->json(['message' => 'Failed to track: '.$e->getMessage()], 500);
         }
     }
 
@@ -2766,7 +2806,7 @@ class TransactionController extends Controller
             try {
                 $response = Http::withHeaders([
                     'Authorization' => config('services.biteship.api_key'),
-                ])->get('https://api.biteship.com/v1/orders/' . $transaction->biteship_order_id);
+                ])->get('https://api.biteship.com/v1/orders/'.$transaction->biteship_order_id);
 
                 if (isset($response['success']) && $response['success'] === true) {
                     $trackingData[$transaction->id] = $response->json();
@@ -2808,14 +2848,14 @@ class TransactionController extends Controller
         $user = $request->user();
 
         // Cari transaksi milik user ini yang statusnya berkaitan dengan proses Refund
-        $refunds = \App\Models\Transaction::with('details.product') // Load relasi produk agar bisa ditampilkan di UI
+        $refunds = Transaction::with('details.product') // Load relasi produk agar bisa ditampilkan di UI
             ->where('user_id', $user->id)
             ->whereIn('status', [
                 'refund_requested',
                 'refund_approved',
                 'refunded',
                 'refund_rejected',
-                'refund_manual_required'
+                'refund_manual_required',
             ])
             ->orderBy('updated_at', 'desc')
             ->get();
@@ -2839,12 +2879,14 @@ class TransactionController extends Controller
     public function adminBulkTrackOrders(Request $request, BiteshipService $biteship)
     {
         $request->validate(['transaction_ids' => 'required|array', 'transaction_ids.*' => 'integer|exists:transactions,id']);
-        if (count($request->transaction_ids) > 20)
+        if (count($request->transaction_ids) > 20) {
             return response()->json(['message' => 'Max 20 tracking at once.'], 422);
+        }
 
         $transactions = Transaction::whereIn('id', $request->transaction_ids)->whereNotNull('biteship_order_id')->where('shipping_method', 'biteship')->get();
-        if ($transactions->isEmpty())
+        if ($transactions->isEmpty()) {
             return response()->json([]);
+        }
 
         $biteshipIds = $transactions->pluck('biteship_order_id', 'id')->toArray();
         $trackingData = $biteship->getBulkTrackingParallel(array_values($biteshipIds));
@@ -2853,6 +2895,7 @@ class TransactionController extends Controller
         foreach ($biteshipIds as $transactionId => $bId) {
             $finalData[$transactionId] = $trackingData[$bId] ?? ['status' => 'pending/error'];
         }
+
         return response()->json($finalData);
     }
 
@@ -2860,14 +2903,14 @@ class TransactionController extends Controller
     {
         $transaction = Transaction::findOrFail($id);
 
-        if ($transaction->shipping_method !== 'biteship' || !$transaction->biteship_order_id) {
+        if ($transaction->shipping_method !== 'biteship' || ! $transaction->biteship_order_id) {
             return response()->json(['message' => 'Tracking information is not available yet.'], 400);
         }
 
         try {
             $response = Http::withHeaders([
                 'Authorization' => config('services.biteship.api_key'),
-            ])->get('https://api.biteship.com/v1/orders/' . $transaction->biteship_order_id);
+            ])->get('https://api.biteship.com/v1/orders/'.$transaction->biteship_order_id);
 
             $data = $response->json();
 
@@ -2878,26 +2921,29 @@ class TransactionController extends Controller
             return response()->json($data);
         } catch (\Exception $e) {
             report($e);
-            return response()->json(['message' => 'Failed to retrieve tracking data: ' . $e->getMessage()], 500);
+
+            return response()->json(['message' => 'Failed to retrieve tracking data: '.$e->getMessage()], 500);
         }
     }
 
     public function printLabel(Request $request, $id, BiteshipService $biteship)
     {
         $transaction = Transaction::findOrFail($id);
-        if (!$transaction->biteship_order_id)
+        if (! $transaction->biteship_order_id) {
             return response()->json(['message' => 'No Biteship ID'], 404);
+        }
 
         try {
             $response = $biteship->getLabelPdfResponse($transaction->biteship_order_id, http_build_query($request->all()));
             if ($response->successful()) {
                 return response($response->body(), 200)
                     ->header('Content-Type', 'application/pdf')
-                    ->header('Content-Disposition', 'inline; filename="Resi-' . $transaction->order_id . '.pdf"');
+                    ->header('Content-Disposition', 'inline; filename="Resi-'.$transaction->order_id.'.pdf"');
             }
+
             return response()->json(['message' => 'Gagal mengambil resi'], 400);
         } catch (\Exception $e) {
-            return response()->json(['message' => 'System error: ' . $e->getMessage()], 500);
+            return response()->json(['message' => 'System error: '.$e->getMessage()], 500);
         }
     }
 
@@ -2906,7 +2952,7 @@ class TransactionController extends Controller
         $payload = $request->all();
         Log::info('Biteship Webhook Received (Queued): ', ['order_id' => $payload['order_id'] ?? null]);
 
-        \App\Jobs\ProcessBiteshipWebhookJob::dispatch($payload);
+        ProcessBiteshipWebhookJob::dispatch($payload);
 
         return response()->json(['message' => 'Webhook received and queued'], 200);
     }
@@ -2915,11 +2961,11 @@ class TransactionController extends Controller
     {
         $transaction = Transaction::with(['details', 'payment', 'user'])->find($id);
 
-        if (!$transaction) {
+        if (! $transaction) {
             return response()->json(['message' => 'Transaksi tidak ditemukan.'], 404);
         }
 
-        if ($transaction->shipping_method === 'biteship' && !empty($transaction->biteship_order_id)) {
+        if ($transaction->shipping_method === 'biteship' && ! empty($transaction->biteship_order_id)) {
             try {
                 $biteship->cancelOrder($transaction->biteship_order_id);
             } catch (\Exception $e) {
@@ -2931,13 +2977,13 @@ class TransactionController extends Controller
 
             $sortedDetails = $transaction->details->sortBy('product_id');
 
-            if (!in_array($transaction->status, $statusesThatAlreadyRestoredStock)) {
+            if (! in_array($transaction->status, $statusesThatAlreadyRestoredStock)) {
                 foreach ($sortedDetails as $detail) {
                     $restoreInventory->execute($detail->product_id, $detail->quantity);
                 }
             }
 
-            if ($transaction->points_used > 0 && !in_array($transaction->status, $statusesThatAlreadyRestoredStock)) {
+            if ($transaction->points_used > 0 && ! in_array($transaction->status, $statusesThatAlreadyRestoredStock)) {
                 $transaction->user->increment('point', $transaction->points_used);
             }
 
@@ -2956,7 +3002,8 @@ class TransactionController extends Controller
 
         $this->revokeMembershipIfBelowThreshold($transaction->user);
 
-        event(new \App\Events\DashboardUpdated());
+        event(new DashboardUpdated);
+
         return response()->json(['message' => 'Transaksi berhasil dihapus secara permanen beserta stok yang dikembalikan.']);
     }
 }
