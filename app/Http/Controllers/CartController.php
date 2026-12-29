@@ -537,8 +537,12 @@ class CartController extends Controller
 
         // 1. KELOMPOKKAN ITEM BERDASARKAN KATEGORI & MIX GROUP
         foreach ($cartItems as $item) {
+            // $cat = $item->product->category;
+            // if (!$cat) continue;
+
+            if (!$item->product) continue;
+
             $cat = $item->product->category;
-            if (!$cat) continue;
 
             $promoConf = $cat->promo_config ?? [];
 
@@ -761,8 +765,42 @@ class CartController extends Controller
         // =====================================================================
         // 👇 KEAMANAN GATED EARLY ACCESS 👇
         // =====================================================================
-        if ($product->early_access_expires_at && now()->lessThan($product->early_access_expires_at) && $product->early_access_tier !== 'none') {
+        // if ($product->early_access_expires_at && now()->lessThan($product->early_access_expires_at) && $product->early_access_tier !== 'none') {
 
+        //     $tierLevel = 0; // Guest / Reguler
+
+        //     if ($user) {
+        //         $pts = $user->point ?? 0;
+        //         if ($pts >= 10000) {
+        //             $tierLevel = 3; // Héritage
+        //         } elseif ($pts >= 2500) {
+        //             $tierLevel = 2; // Élan
+        //         } else {
+        //             $tierLevel = 1; // Muse
+        //         }
+        //     }
+
+        //     $reqTier = 0;
+        //     if ($product->early_access_tier === 'heritage') $reqTier = 3;
+        //     elseif ($product->early_access_tier === 'elan') $reqTier = 2;
+        //     elseif ($product->early_access_tier === 'muse') $reqTier = 1;
+
+        //     if ($tierLevel < $reqTier) {
+        //         return response()->json([
+        //             'message' => 'Akses ditolak: Produk ini masih dalam masa rilis eksklusif Early Access.'
+        //         ], 403);
+        //     }
+        // }
+        // 👆 ================================================================== 👆
+
+        $earlyTier = strtolower(trim((string) ($product->early_access_tier ?? '')));
+
+        if (
+            $product->early_access_expires_at &&
+            now()->lessThan($product->early_access_expires_at) &&
+            $earlyTier !== '' &&
+            $earlyTier !== 'none'
+        ) {
             $tierLevel = 0; // Guest / Reguler
 
             if ($user) {
@@ -776,10 +814,12 @@ class CartController extends Controller
                 }
             }
 
-            $reqTier = 0;
-            if ($product->early_access_tier === 'heritage') $reqTier = 3;
-            elseif ($product->early_access_tier === 'elan') $reqTier = 2;
-            elseif ($product->early_access_tier === 'muse') $reqTier = 1;
+            $reqTier = match ($earlyTier) {
+                'heritage' => 3,
+                'elan'     => 2,
+                'muse'     => 1,
+                default    => 0,
+            };
 
             if ($tierLevel < $reqTier) {
                 return response()->json([
@@ -787,7 +827,6 @@ class CartController extends Controller
                 ], 403);
             }
         }
-        // 👆 ================================================================== 👆
 
         $cartItem = Cart::where('user_id', $user->id)
             ->where('product_id', $product->id)
@@ -828,7 +867,9 @@ class CartController extends Controller
 
         return response()->json([
             'message' => 'Ditambahkan ke keranjang',
-            'cart_id' => $cartItem->id
+            'cart_id' => $cartItem->id,
+            'quantity'     => (int) $cartItem->quantity,
+            'gross_amount' => (float) $cartItem->gross_amount,
         ]);
     }
 
